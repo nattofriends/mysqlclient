@@ -6,7 +6,8 @@ from concurrent.futures import ThreadPoolExecutor
 import pytest
 from configdb import connection_factory, connection_kwargs
 
-from MySQLdb._exceptions import ProgrammingError
+from MySQLdb import _mysql
+from MySQLdb._exceptions import NotSupportedError, ProgrammingError
 from MySQLdb.connections import Connection
 from MySQLdb.constants import CLIENT, FIELD_TYPE
 
@@ -249,3 +250,65 @@ def test_result_concurrent_use_raises(conn):
     done.wait()
     thread.join()
     assert thread_error is None
+
+
+@pytest.mark.skipif(
+    not _mysql.HAVE_QUERY_ATTRIBUTES,
+    reason="client library does not provide mysql_bind_param()",
+)
+def test_connection_query_query_attributes(conn):
+    conn.query(
+        "SELECT mysql_query_attribute_string('n1'),"
+        " mysql_query_attribute_string('traceparent')",
+        query_attributes={b"n1": b"v1"},
+    )
+    result = conn.store_result()
+    assert result.fetch_row(0) == (("v1", None),)
+
+
+@pytest.mark.skipif(
+    not _mysql.HAVE_QUERY_ATTRIBUTES,
+    reason="client library does not provide mysql_bind_param()",
+)
+def test_send_query_query_attributes(conn):
+    conn.send_query(
+        "SELECT mysql_query_attribute_string('n1'),"
+        " mysql_query_attribute_string('traceparent')",
+        query_attributes={"n1": "v1"},
+    )
+    conn.read_query_result()
+    result = conn.store_result()
+    assert result.fetch_row(0) == (("v1", None),)
+
+
+@pytest.mark.skipif(
+    _mysql.HAVE_QUERY_ATTRIBUTES,
+    reason="client library provides mysql_bind_param()",
+)
+def test_query_attributes_unsupported_client(conn):
+    cursor = conn.cursor()
+    with pytest.raises(NotSupportedError):
+        cursor.execute(
+            "SELECT 1",
+            query_attributes={
+                "traceparent": "00-00000000000000000000000000000001-0000000000000001-01"
+            },
+        )
+
+
+@pytest.mark.parametrize(
+    "attrs,exc",
+    [
+        ({"": "v1"}, ValueError),
+        ({1: "v1"}, TypeError),
+        ({"n1": 1}, TypeError),
+        ([("n1", "v1")], TypeError),
+    ],
+)
+def test_query_attributes_invalid(conn, attrs, exc):
+    with pytest.raises(exc):
+        conn.query("SELECT 1", query_attributes=attrs)
+    # The failed call must not send the statement or break the connection.
+    cursor = conn.cursor()
+    cursor.execute("SELECT 1")
+    assert cursor.fetchone() == (1,)
